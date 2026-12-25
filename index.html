@@ -1,0 +1,856 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#050505">
+  <title>ASCII Eye 4K</title>
+  <meta name="description" content="An interactive eye drawn with 14 punctuation marks and symbols on a 4K canvas. Move your pointer to guide its gaze, click to blink, or press S to save a frame.">
+  <style>
+    * { box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background: #050505; }
+    body { touch-action: none; }
+    canvas {
+      display: block;
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      touch-action: none;
+      user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+  </style>
+</head>
+<body>
+<canvas width="3840" height="2160" role="img" aria-label="A blue eye made of text follows your pointer. Click or tap to blink. Press S to save a 4K image.">
+  This interactive eye requires a browser with HTML Canvas support.
+</canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.querySelector('canvas');
+  const screen = canvas.getContext('2d');
+  const FPS = 60;
+  const FRAME = 1000 / FPS;
+  const BLINK_TIME = 0.337;
+  const HEART_RATE = 64;
+  const CHARS = ')(;:/-.,?!’@“& ';
+  // Use the same scale on both axes to keep the pupil circular.
+  const HALF = 600, R = 226, WIDTH = 1480, HEIGHT = WIDTH * 9 / 16;
+  const TAU = Math.PI * 2;
+  const { sin, cos, abs, sqrt, exp, hypot, floor, min, max, round } = Math;
+  const clamp = (v, lo = 0, hi = 1) => min(hi, max(lo, v));
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const smooth = (a, b, v) => {
+    const t = clamp((v - a) / (b - a));
+    return t * t * (3 - 2 * t);
+  };
+  const bell = x => exp(-x * x);
+  const pick = (str, t) => str[min(str.length - 1, floor(t * str.length))];
+
+  // Seed each texture so the iris fibers and capillaries stay in place as the window resizes.
+  function randomSource(seed) {
+    return () => {
+      seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+  }
+
+  function surface(w, h) {
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    return c;
+  }
+
+  // Rasterize each monospace character once and reuse its shape throughout the eye.
+  // A space leaves its cell transparent.
+  const GW = 18, GH = 27, STRIP = GW * (CHARS.length - 1);
+  const type = surface(STRIP, GH);
+  const font = type.getContext('2d');
+  font.fillStyle = font.strokeStyle = '#fff';
+  font.lineJoin = 'round';
+  for (let i = 0; i < CHARS.length - 1; i++) {
+    const ch = CHARS[i];
+    const light = '.,-'.includes(ch);
+    font.font = '700 ' + (light ? 34 : 29) + 'px Consolas, "Liberation Mono", Menlo, monospace';
+    const m = font.measureText(ch);
+    const w = m.actualBoundingBoxLeft + m.actualBoundingBoxRight;
+    const h = m.actualBoundingBoxAscent + m.actualBoundingBoxDescent;
+    const stroke = light ? 2.5 : 0.74;
+    const scale = min(1, (GW - stroke - 1) / w, (GH - stroke - 1) / h);
+    font.save();
+    font.translate(GW * (i + 0.5), GH * 0.5);
+    font.scale(scale, scale);
+    const x = (m.actualBoundingBoxLeft - m.actualBoundingBoxRight) / 2;
+    const y = (m.actualBoundingBoxAscent - m.actualBoundingBoxDescent) / 2;
+    font.lineWidth = stroke;
+    font.strokeText(ch, x, y);
+    font.fillText(ch, x, y);
+    font.restore();
+  }
+
+  // Precompute color ramps so repeated glyphs can share the same shades.
+  function palette(n, color) {
+    const rows = Array.from({length: n}, (_, i) => color(i / (n - 1)).map(round));
+    return t => rows[round(clamp(t) * (n - 1))];
+  }
+
+  function ramp(n, ...stops) {
+    const rgb = stops.map(hex => [hex >> 16, (hex >> 8) & 255, hex & 255]);
+    return palette(n, t => {
+      const p = t * (rgb.length - 1), i = min(floor(p), rgb.length - 2);
+      return rgb[i].map((v, j) => lerp(v, rgb[i + 1][j], p - i));
+    });
+  }
+
+  const ice = ramp(60, 0x06101a, 0x0c2b46, 0x116087, 0x2395b8, 0x66cfe2, 0xb7f3ff, 0xf2ffff);
+  const sea = ramp(44, 0x07121b, 0x11394a, 0x377786, 0x74b2b7, 0xd4f5e7, 0xffffff);
+  const amber = ramp(38, 0x180f0d, 0x6e4524, 0xba7931, 0xf8bc69, 0xffebaf, 0xfffdea);
+  const vein = ramp(28, 0x5a0000, 0x930c19, 0xd11a2a);
+  const skin = ramp(52, 0x0c090a, 0x3c2829, 0x79423e, 0xb56858, 0xe6a283, 0xffdbc2);
+  const lash = ramp(38, 0x09090b, 0x25212a, 0x56454b, 0x96716a, 0xd1a899);
+  const silver = ramp(38, 0x0c1015, 0x3c4b5f, 0x7897b3, 0xb0dbf4, 0xecfcff, 0xffffff);
+  const black = ramp(6, 0x000000, 0x0a0b0e);
+  const white = Array.from({length: 10}, (_, k) => {
+    const red = k / 9;
+    return palette(20, t => [
+      19 + 236 * t * (0.965 + 0.035 * red),
+      30 + 225 * t * (1 - 0.84 * red),
+      52 + 203 * t * (1 - 0.9 * red)
+    ]);
+  });
+
+  // Build small rotated masks from each glyph in the atlas.
+  // Average 4 × 4 samples per pixel to keep tiny punctuation visible.
+  const masks = new Map();
+  const alpha = font.getImageData(0, 0, STRIP, GH).data;
+  const turns = 32;
+  function maskFor(ch, height, rotation, fineX, fineY) {
+    const code = CHARS.indexOf(ch);
+    const key = ((height * turns + rotation) * CHARS.length + code) * 4 + fineX + 2 * fineY;
+    const cached = masks.get(key);
+    if (cached) return cached;
+    const a = rotation * TAU / turns;
+    const cs = cos(a) * GH / height, sn = sin(a) * GH / height;
+    const radius = Math.ceil(0.61 * height + 0.5);
+    const pixels = [];
+    for (let y = -radius; y <= radius; y++) {
+      for (let x = -radius; x <= radius; x++) {
+        let total = 0;
+        for (let j = 0; j < 4; j++) {
+          for (let i = 0; i < 4; i++) {
+            const px = x + (i - 1.5) * 0.25 - fineX * 0.5;
+            const py = y + (j - 1.5) * 0.25 - fineY * 0.5;
+            const u = floor(GW / 2 + px * cs + py * sn);
+            const v = floor(GH / 2 - px * sn + py * cs);
+            if (u >= 0 && u < GW && v >= 0 && v < GH) {
+              total += alpha[(v * STRIP + code * GW + u) * 4 + 3];
+            }
+          }
+        }
+        if (total) pixels.push(x, y, total / (16 * 255));
+      }
+    }
+    const data = Float32Array.from(pixels);
+    masks.set(key, data);
+    return data;
+  }
+
+  // Typeset each transparent layer once. Only the glyph mask and its opacity
+  // determine which pixels receive ink.
+  function glyph(ctx, ch, ink, x, y, size, angle = 0) {
+    if (ch === ' ' || ctx.globalAlpha <= 0) return;
+    const h = max(3, round(size * resolution));
+    const turn = (round(angle * turns / TAU) % turns + turns) % turns;
+    const { width, height, data } = ctx.pixels;
+    const x2 = round(width + x * ctx.sx * 2 - 1);
+    const y2 = round(height + y * ctx.sy * 2 - 1);
+    const mask = maskFor(ch, h, turn, x2 & 1, y2 & 1);
+    const cx = x2 >> 1, cy = y2 >> 1;
+    for (let i = 0; i < mask.length; i += 3) {
+      const u = cx + mask[i], v = cy + mask[i + 1];
+      if (u < 0 || u >= width || v < 0 || v >= height) continue;
+      const p = 4 * (v * width + u);
+      const opacity = mask[i + 2] * ctx.globalAlpha;
+      const behind = data[p + 3] / 255 * (1 - opacity);
+      const weight = 1 / (opacity + behind);
+      data[p]     = (opacity * ink[0] + behind * data[p]) * weight;
+      data[p + 1] = (opacity * ink[1] + behind * data[p + 1]) * weight;
+      data[p + 2] = (opacity * ink[2] + behind * data[p + 2]) * weight;
+      data[p + 3] = 255 * (opacity + behind);
+    }
+  }
+
+  // Keep the glyph grid independent of the CSS viewport. Every layer renders
+  // at 4K resolution, so resizing the window preserves the texture.
+  const resolution = canvas.width / WIDTH;
+  const pitch = 0.175;  // The main glyphs are about 4–5 pixels tall in the 4K frame.
+
+  function layer(w, h, paint = null) {
+    const img = surface(Math.ceil(w * resolution), Math.ceil(h * resolution));
+    const ctx = img.getContext('2d');
+    ctx.setTransform(img.width / w, 0, 0, img.height / h, img.width / 2, img.height / 2);
+    if (paint) {
+      const pixels = ctx.createImageData(img.width, img.height);
+      paint({ pixels, sx: img.width / w, sy: img.height / h, globalAlpha: 1 });
+      ctx.putImageData(pixels, 0, 0);
+    }
+    return { img, w, h };
+  }
+  function stamp(ctx, l, x = 0, y = 0) {
+    ctx.drawImage(l.img, x - l.w / 2, y - l.h / 2, l.w, l.h);
+  }
+
+  // Separate curves describe the eyelids. The tear duct makes a small notch
+  // on the left, while the outer corner sits slightly higher on the right.
+  function spline(points) {
+    const tangent = points.map((_, i) => {
+      const a = points[max(0, i - 1)], b = points[min(i + 1, points.length - 1)];
+      return (b[1] - a[1]) / (b[0] - a[0]);
+    });
+    return x => {
+      let i = 0;
+      while (i < points.length - 2 && x > points[i + 1][0]) i++;
+      const [x0, y0] = points[i], [x1, y1] = points[i + 1];
+      const d = x1 - x0, t = clamp((x - x0) / d);
+      return lerp(y0, y1, t * t * (3 - 2 * t))
+        + t * (1 - t) * d * ((1 - t) * tangent[i] - t * tangent[i + 1]);
+    };
+  }
+  const top = spline([[-600,55],[-578,25],[-546,13],[-510,-12],[-416,-90],
+    [-284,-166],[-139,-207],[-40,-215],[119,-195],[270,-143],
+    [422,-74],[524,-41],[600,-31]]);
+  const bottom = spline([[-600,55],[-568,76],[-522,82],[-473,102],[-379,143],
+    [-216,184],[-54,198],[85,197],[247,166],[413,100],[533,17],[600,-31]]);
+
+  function opening(closed, lift) {
+    const path = new Path2D();
+    const shade = new Path2D();
+    const width = 3, n = 2 * HALF / width;
+
+    for (let i = 0; i <= n; i++) {
+      const x = i * width - HALF;
+      const y = lidY(x, true, closed, lift);
+      path.lineTo(x, y);
+      shade.lineTo(x, y - 3);
+    }
+    for (let i = n; i >= 0; i--) {
+      const x = i * width - HALF;
+      path.lineTo(x, lidY(x, false, closed, lift));
+    }
+    path.closePath();
+    return { path, shade };
+  }
+
+  // Warm the sclera toward both corners. Denser marks deepen the shadows,
+  // and bright commas and periods catch the light on the surface.
+  function paintSclera(ctx) {
+    const rng = randomSource(87513);
+    const dx = 4.48 * pitch, dy = 6.15 * pitch;
+    for (let row = -Math.ceil(250 / dy); row <= 250 / dy; row++) {
+      for (let col = -Math.ceil(675 / dx); col <= 675 / dx; col++) {
+        const x = dx * (col + (row % 2) * 0.17 + (rng() - 0.5) * 0.55);
+        const y = dy * (row + (rng() - 0.5) * 0.84)
+          - 9 * (x / HALF) ** 2 * (1 + 0.008 * row * dy)
+          + 1.5 * sin(0.062 * x + 0.038 * row) + 0.56 * sin(0.137 * x + 0.12 * row);
+        if (y < top(x) - 65 || y > bottom(x) + 65) continue;
+        const u = abs(x) / HALF;
+        const falloff = (x / 724) ** 2 + ((y + 18) / 284) ** 2;
+        const light = sqrt(clamp(1 - falloff));
+        const corner = smooth(0.55, 1, u);
+        const grain = 0.021 * sin(y * 0.057 + x * 0.021)
+          + 0.019 * sin(y * 0.093 - x * 0.026) + (rng() - 0.5) * 0.135;
+        const t = clamp((light * 1.18 - 0.092) * (1 - 0.28 * corner) + grain);
+        const red = clamp(corner * (0.87 + 0.12 * sin(y * 0.052 + 2.2 * sin(x * 0.035)))
+          + 0.05 * rng());
+        const hue = white[round(9 * red)];
+        const tone = t + 0.26 * (rng() - 0.5);
+        const key = tone > 0.77 ? '..,,.--,.-’,-,.' : tone > 0.53 ? ',-.,“:’/;()' : '&;:?@;:()';
+        const ch = pick(key, rng());
+        // Add midtones between neighboring characters to soften the shadows.
+        glyph(ctx, '.,-'[abs(col + row) % 3], hue(t * 0.76),
+          x - dx * 0.46, y + dy * 0.08, pitch * 10.8);
+        glyph(ctx, ch, hue(t), x, y, (11.75 + rng()) * pitch);
+        if (rng() < 0.56 + t * 0.44) {
+          glyph(ctx, pick('.,-..’', rng()), hue(t * (0.57 + rng() * 0.42)),
+            x + dx * 0.48, y + dy * 0.49, pitch * (8.1 + rng() * 2.9));
+        }
+      }
+    }
+  }
+
+  // Build each blood vessel from branching chains of characters.
+  // Taper the branches by reducing glyph size and opacity toward their tips.
+  function paintVeins(ctx) {
+    const rng = randomSource(937);
+    function branch(x, y, angle, length, thick, depth) {
+      const step = 1.22, count = Math.ceil(length / step);
+      const phase = rng() * TAU, phase2 = rng() * TAU;
+      let turn = 0, next = 0.18 + 0.19 * rng();
+      for (let i = 0; i < count; i++) {
+        const q = i / count, s = step * i;
+        turn = 0.94 * turn + 0.197 * (rng() - 0.5);
+        const a = angle + turn + 0.21 * sin(s * 0.095 + phase)
+          + 0.27 * sin(s * 0.037 + phase2);
+        x += step * cos(a);
+        y += step * sin(a);
+        if (abs(x) < 140 || abs(x) > 680 || abs(y) > 233) break;
+        const k = thick * (1 - 0.56 * q);
+        const size = (7.25 + 9.6 * k) * pitch;
+        const ch = pick('(/))(/’“/', rng());
+        const slant = ch === '/' ? -2.03 : -Math.PI / 2;
+        ctx.globalAlpha = clamp((1 - q * q) * (0.48 + 0.62 * k));
+        glyph(ctx, pick('.,-', rng()), vein(0.19 + 0.19 * sin(phase + 5 * q)), x + 0.47, y + 0.3, size * 1.31, a);
+        glyph(ctx, ch, vein(0.48 + 0.52 * rng()), x, y, size, a + slant);
+        if (depth > 0 && q > next) {
+          const fork = (rng() < 0.5 ? -1 : 1) * (0.38 + 0.68 * rng());
+          branch(x, y, a + fork, length * (0.18 + 0.29 * rng()), k * 0.76, depth - 1);
+          next += 0.19 + rng() * 0.3;
+        }
+      }
+    }
+    for (const side of [-1, 1]) {
+      for (let j = 0; j < 27; j++) {
+        const x = side * (498 + 148 * rng()), y = lerp(top(x) - 26, bottom(x) + 28, rng());
+        const dir = (side < 0 ? 0 : Math.PI) + (rng() - 0.5) * 1.66;
+        branch(x, y, dir, 112 + rng() * 224, 0.52 + 0.53 * rng(), 2);
+      }
+      for (let j = 0; j < 14; j++) {
+        const x = side * (260 + 230 * rng()), low = rng() < 0.55;
+        branch(x, low ? bottom(x) + 18 : top(x) - 18,
+          (low ? -1 : 1) * (1 + 1.23 * rng()), 55 + 112 * rng(), 0.63, 1);
+      }
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function paintCorners(ctx) {
+    const rng = randomSource(3719);
+    for (const side of [-1, 1]) {
+      const w = side === -1 ? 112 : 62;
+      for (let d = 0; d < w; d += 4.7 * pitch) {
+        const x = side * (HALF - d), a = top(x), b = bottom(x);
+        for (let y = a; y <= b; y += 6.4 * pitch) {
+          const q = (y - a) / (b - a || 1);
+          const ridge = d / w - 0.14 * sin(q * 4.8 + 0.5) + (1 - q) * 0.33;
+          const shine = bell((ridge - 0.67) / 0.09);
+          ctx.globalAlpha = 1 - smooth(0.58, 1.04, ridge);
+          const value = 0.23 + 0.15 * rng() + 0.22 * q + 0.27 * shine;
+          glyph(ctx, pick('@&:;/()?!', rng()), skin(value), x, y, 10 * pitch);
+          if (rng() < 0.17 + 0.29 * shine) {
+            glyph(ctx, pick(',.-', rng()), silver(value), x + 1, y + 1, (5 + 4 * rng()) * pitch);
+          }
+        }
+      }
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  // Periodic noise keeps the angular texture continuous across −π and π.
+  function circularNoise(n, rng) {
+    const values = Float32Array.from({length: n}, () => 2 * rng() - 1);
+    return a => {
+      const x = (a / TAU + 3) * n, i = floor(x);
+      return lerp(values[i % n], values[(i + 1) % n], smooth(0, 1, x - i));
+    };
+  }
+
+  function paintIris(ctx) {
+    const rng = randomSource(42079);
+    const field = circularNoise(27, rng), folds = circularNoise(71, rng);
+    const rays = circularNoise(158, rng), fine = circularNoise(307, rng);
+    const edge = a => 0.51 + 0.047 * field(a) + 0.036 * folds(a) + 0.023 * rays(a);
+    const twist = (a, r) => 0.044 * sin(10 * a + r * 6) * (1 - r)
+      + 0.012 * sin(32 * a - 4 * r) + 0.013 * sin(17 * r + 16 * a);
+
+    // Layer radial bundles, an irregular collar around the pupil,
+    // and shallow concentric folds near the outer rim of the iris.
+    const dx = 4.45 * pitch, dy = 6.31 * pitch;
+    const cols = Math.ceil(R / dx), rows = Math.ceil(R / dy);
+    for (let j = -rows; j <= rows; j++) {
+      for (let i = -cols; i <= cols; i++) {
+        const x = dx * (i + (rng() - 0.5) * 0.24);
+        const y = dy * (j + (rng() - 0.5) * 0.19);
+        const r = hypot(x, y) / R;
+        if (r < 0.29 || r > 1) continue;
+        const angle = Math.atan2(y, x), a = angle + twist(angle, r);
+        const f = field(a), v = rays(a), collar = r - edge(a);
+        const streak = 0.12 * f + 0.105 * folds(a) + 0.16 * v + 0.11 * fine(a);
+        const crypt = bell((collar - 0.073) / 0.072) * max(0, -folds(a * 2.0));
+        const ring = 0.05 * sin(102 * r + 3.2 * f + sin(a * 3)) * smooth(0.63, 0.87, r);
+        const rim = 1 - smooth(0.815 + 0.033 * f, 0.987, r);
+        const light = 0.484 + 0.119 * sin(angle - 0.46) + 0.09 * bell((r - 0.7) / 0.19);
+        let t = light + streak - 0.38 * crypt + ring + (rng() - 0.5) * 0.25;
+        t += 0.21 * bell(collar / 0.028);
+        t *= (0.10 + 0.90 * rim) * smooth(0.307, 0.48, r);
+        const gold = 1 - smooth(-0.025, 0.06, collar);
+        const hue = rng() < gold ? amber : (f + 0.58 * v > 0.38 ? sea : ice);
+        const key = t < 0.25 ? '@@&&?;:' : t < 0.77 ? '()/!’’“/();' : '.,-’“!/';
+        glyph(ctx, pick(key, rng()), hue(t), x, y, (10 + rng() * 1.5) * pitch);
+        if (r < 0.95 && rng() < 0.82) {
+          glyph(ctx, pick('’.,-:!/', rng()), hue(t * (0.64 + rng() * 0.36)),
+            x + dx / 2, y + dy / 2, (5.8 + rng() * 2.4) * pitch);
+        }
+      }
+    }
+
+    // Vary the length and direction of individual fibers within each bundle.
+    // Each stroke is a series of rotated characters.
+    for (let i = 0; i < 3030; i++) {
+      const a = TAU * rng(), f = field(a);
+      const start = 0.343 + rng() ** 2 * 0.405;
+      const end = min(0.963, start + 0.135 + 0.47 * rng());
+      const phase = TAU * rng(), bend = (rng() - 0.5) * 0.104;
+      const tone = rng(), size = (7.2 + 4.1 * rng()) * pitch;
+      const hue = rng() < 0.25 + 0.25 * f ? sea : ice;
+      for (let r = start; r < end; r += size * 0.63 / R) {
+        const q = (r - start) / (end - start);
+        const theta = a - 1.27 * twist(a, r) + bend * (r - 0.66)
+          + 0.012 * sin(21 * r + phase);
+        const x = R * r * cos(theta), y = R * r * sin(theta);
+        const ch = pick('()!//(’)!', rng());
+        const collar = r - edge(a);
+        const t = (0.112 + tone * 0.758 + 0.12 * sin(a) + 0.149 * folds(a) + 0.135 * rays(a) + 0.15 * rng())
+          * (1 - smooth(0.83, 0.98, r));
+        const ink = collar < 0.01 && tone > 0.23 ? amber : hue;
+        ctx.globalAlpha = 0.5 + 0.44 * sin(q * Math.PI);
+        glyph(ctx, ch, ink(t), x, y, size, theta - (ch === '/' ? 2.03 : Math.PI / 2));
+      }
+    }
+    ctx.globalAlpha = 1;
+    // Break up the golden ring with small gaps between bundles.
+    for (let i = 0; i < 2630; i++) {
+      const a = rng() * TAU, r = R * (edge(a) + 0.066 * (rng() - 0.5));
+      const hue = rng() < 0.57 ? amber : sea;
+      glyph(ctx, pick('.,-!’“/;', rng()), hue(0.44 + 0.5 * rng()),
+        r * cos(a), r * sin(a), (4.5 + 4 * rng()) * pitch, a);
+    }
+  }
+
+  function paintPupil(ctx) {
+    const rng = randomSource(713);
+    for (let y = -100; y <= 100; y += 7.3 * pitch) {
+      for (let x = -100; x <= 100; x += 5.2 * pitch) {
+        const r = hypot(x, y) / 100;
+        if (r <= 1) glyph(ctx, pick('@@&&;?:', rng()), black(0.3 * rng() + 0.54 * r ** 4),
+          x, y, 10.3 * pitch);
+      }
+    }
+  }
+
+  // Reflect a fixed light source on the curved surface of the cornea.
+  function paintReflections(ctx) {
+    const rng = randomSource(347);
+    function glint(cx, cy, rx, ry, tilt, power, split) {
+      const step = 2.41 * pitch;
+      for (let y = -ry * 1.8; y <= ry * 1.8; y += step) {
+        for (let x = -rx * 1.8; x <= rx * 1.8; x += step) {
+          const u = x / rx, v = y / ry;
+          const r = (abs(u + 0.17 * v * v) ** 2.25 + abs(v) ** 2.25) ** (1 / 2.25);
+          const k = power * (1 - smooth(0.71, 1.22, r) + 0.27 * bell(r / 1.38));
+          if (k < 0.085 || (r > 0.91 && rng() > k)) continue;
+          if (split && abs(u - 0.34 + 0.14 * v) < 0.065 && rng() > 0.34) continue;
+          const px = cx + x * cos(tilt) - y * sin(tilt) + (rng() - 0.5) * step * 0.47;
+          const py = cy + x * sin(tilt) + y * cos(tilt) + (rng() - 0.5) * step * 0.47;
+          glyph(ctx, pick('..,.-', rng()), silver(k), px, py, (7.1 + 2.8 * rng()) * pitch, tilt);
+        }
+      }
+    }
+    glint(-46, -51, 26, 19, -0.48, 1, true);
+    glint(-78, -28, 7.5, 7, -0.52, 0.99, false);
+    glint(-13, -66, 6, 4, -0.28, 0.95, false);
+    glint(57, 44, 7, 4.7, -0.67, 0.83, false);
+    glint(67, 34, 3, 2, -0.8, 0.8, false);
+    // Scatter small highlights along narrow arcs.
+    for (let i = 0; i < 3180; i++) {
+      const a = 0.29 + 1.11 * rng();
+      const arc = 0.54 + 0.3 * sin(8 * a - 0.2) + 0.15 * sin(22 * a - 1);
+      const r = 146 + sin(a) * 17 + 5 * (rng() + rng() - 1);
+      if (arc < 0.41 + rng() * 0.45) continue;
+      glyph(ctx, pick('.,-', rng()), silver(0.35 + arc * 0.45),
+        r * cos(a), r * sin(a), pitch * (6.6 + 4 * rng()), a + Math.PI / 2);
+    }
+    for (let i = 0; i < 3480; i++) {
+      const a = 0.32 + rng() * 1.8, r = 147 + 33 * sin(a) + 15 * (rng() - 0.5);
+      if (sin(6 * a + 1) + rng() > 0.53) {
+        glyph(ctx, pick('.,-’', rng()), silver(0.26 + 0.5 * rng()),
+          r * cos(a), r * sin(a), (5.2 + 3.9 * rng()) * pitch, a + Math.PI / 2);
+      }
+    }
+  }
+
+  // Fade the folds of skin into darkness away from the eye.
+  function paintFolds(ctx) {
+    const rng = randomSource(9773);
+    for (const upper of [true, false]) {
+      const dir = upper ? -1 : 1;
+      for (let x = -588; x < 609; x += 5.4 * pitch) {
+        const u = x / HALF, arch = max(0, 1 - u * u);
+        const base = upper ? top(x) : bottom(x);
+        const depth = upper ? 28 + 52 * arch + 13 * u : 15 + 31 * arch;
+        const fine = 2.2 * sin(x / 58) + 0.72 * sin(0.081 * x);
+        const center = depth + fine;
+        const fade = smooth(-0.99, -0.57, u) * smooth(1.0, 0.83, u);
+        for (let h = 10; h < depth + 66; h += 6.6 * pitch) {
+          const d = h - center;
+          const line = bell(d / 6.1);
+          const t = 0.44 * line + 0.174 * bell((d - 10) / 26) + 0.24 * bell(h / 27);
+          if (rng() > 0.24 + 2.1 * t) continue;
+          const hue = rng() < 0.67 ? skin : lash;
+          glyph(ctx, pick(d < -5 ? '.,-:;“)' : '.,-:;?!/(', rng()),
+            hue(t * fade * (0.48 + 0.72 * rng()) * (upper ? 1 : 0.79)),
+            x, base + dir * (h + rng() * 3), pitch * (7 + 3.7 * rng()));
+        }
+      }
+    }
+  }
+
+  function lidY(x, upper, closed, lift) {
+    // Let the lids follow vertical gaze slightly while the corners stay fixed.
+    const arch = 1 - (x / HALF) ** 2;
+    const a = top(x) + lift * arch, b = bottom(x) + 0.44 * lift * arch;
+    const join = lerp(a, b, 0.8 + 0.035 * arch);
+    return lerp(upper ? a : b, join, closed);
+  }
+
+  // Each cluster of lashes has its own root, direction and curvature.
+  // Cache the clusters as small sprites to avoid typesetting them every frame.
+  function makeLashes(upper) {
+    const rng = randomSource(upper ? 91 : 143);
+    const clusters = upper ? 85 : 54;
+    const dir = upper ? -1 : 1;
+    const tufts = [];
+    for (let i = 0; i < clusters; i++) {
+      const root = lerp(-489, 566, (i + rng()) / clusters);
+      const u = root / HALF;
+      const fullness = (0.28 + 0.72 * smooth(-0.9, -0.02, u)) * (1 - 0.32 * u ** 4);
+      const length = (upper ? 104 : 61) * fullness * (0.58 + 0.56 * rng());
+      const lean = (upper ? 0.18 : 0.12) + 0.71 * u + (rng() - 0.5) * 0.3;
+      const count = 1 + floor(rng() * (upper ? 4.7 : 3.0));
+      const letters = [];
+      let left = 0, right = 0, height = 0;
+      for (let k = 0; k < count; k++) {
+        const x = 13 * (rng() - 0.5), y = 4 + 6 * rng();
+        const len = length * (0.57 + 0.57 * rng());
+        const curve = lean + 0.42 * (rng() - 0.5);
+        const bend = 0.22 * sin(i * 0.67) + 0.28 * (rng() - 0.5) + 0.075 * u;
+        const steps = max(3, round(len / (6.1 * pitch)));
+        const light = (upper ? 0.76 : 0.55) * (0.46 + 0.68 * rng());
+        for (let j = 0; j <= steps; j++) {
+          const t = j / steps;
+          const px = x + len * (curve * t + bend * t * t);
+          const py = y + len * (t * 0.47 + 0.53 * t * t);
+          const ch = pick('///(()/)', rng());
+          const a = Math.atan2(dir * (0.47 + 1.06 * t), curve + 2 * bend * t);
+          const br = light * (0.33 + 0.73 * sin(0.28 + 3 * t)) * (0.86 + 0.28 * rng());
+          left = min(left, px);
+          right = max(right, px);
+          height = max(height, py);
+          letters.push({ch, ink: lash(br), px, py: dir * py, size: pitch * (21.4 - 13.9 * t),
+            angle: a - (ch === '/' ? 2.03 : Math.PI / 2)});
+        }
+      }
+      const ox = (left + right) / 2, oy = dir * height / 2;
+      const sprite = layer(right - left + 24, height + 24, ctx => {
+        for (const p of letters) glyph(ctx, p.ch, p.ink, p.px - ox, p.py - oy, p.size, p.angle);
+      });
+      tufts.push({ root, ox, oy, sprite, phase: 0.065 * sin(i * 1.26) });
+    }
+    return tufts;
+  }
+
+  function makeLid(upper) {
+    const dir = upper ? -1 : 1;
+    const rng = randomSource(upper ? 782 : 3414);
+    const light = upper ? [0.34,0.22,0.48,0.31,0.16] : [0.62,0.39,0.29,0.16];
+    const rim = layer(1232, 88, ctx => {
+      for (let x = -HALF; x <= HALF; x += 4.75 * pitch) {
+        const fade = (1 - 0.59 * abs(x / HALF) ** 6) * smooth(600, 566, abs(x));
+        ctx.globalAlpha = smooth(600, 571, abs(x));
+        for (let n = 0; n < light.length * 6; n++) {
+          const j = floor(n / 6);
+          const dy = (n * 5.85 + (rng() - 0.5) * 3.1) * pitch;
+          const ink = (upper && j < 2 ? lash : skin)(light[j] * fade * (0.68 + 0.6 * rng()));
+          const key = j < 2 ? '@&??;:(&@' : '/!;:()“’,.-';
+          glyph(ctx, pick(key, rng()), ink, x, dir * dy, (9.1 + rng() * 1.7) * pitch);
+        }
+        // Catch the light along the tear line of the lower lid.
+        if (!upper) {
+          const glint = 0.36 + 0.28 * sin(0.012 * x - 1.8) ** 4 + 0.32 * rng();
+          glyph(ctx, pick('.,--.’', rng()), silver(glint * fade),
+            x, -(1.2 + rng() * 2.9), (9.5 + 3.5 * rng()) * pitch);
+        } else if (rng() < 0.72) {
+          glyph(ctx, pick('.,-’', rng()), skin((0.28 + 0.37 * rng()) * fade),
+            x, -10.5, 9.7 * pitch);
+        }
+      }
+    });
+    return { upper, rim, lashes: makeLashes(upper) };
+  }
+
+  function paintLids(ctx, lids, closed, lift) {
+    for (const {upper, rim, lashes} of lids) {
+      // Fit short strips of text to the changing slope of the eyelid.
+      const ratio = rim.img.width / rim.w, step = 10;
+      let y = lidY(-HALF, upper, closed, lift);
+      ctx.globalAlpha = upper ? 1 : 1 - 0.45 * closed ** 4;
+      for (let x = -HALF; x < HALF; x += step) {
+        const next = lidY(x + step, upper, closed, lift);
+        ctx.save();
+        ctx.transform(1, (next - y) / step, 0, 1, x, y);
+        ctx.drawImage(rim.img, (x + rim.w / 2) * ratio, 0, (step + 0.5) * ratio,
+          rim.img.height, 0, -rim.h / 2, step + 0.5, rim.h);
+        ctx.restore();
+        y = next;
+      }
+      // The upper lashes tilt downward with a slight delay during a blink.
+      for (const { root, ox, oy, sprite, phase } of lashes) {
+        const turn = closed + phase * sin(Math.PI * closed);
+        const projection = upper ? 1 - 1.57 * turn : 1 - 0.19 * turn;
+        if (abs(projection) < 0.04) continue;
+        ctx.save();
+        ctx.translate(root, lidY(root, upper, closed, lift));
+        ctx.scale(1, projection);
+        stamp(ctx, sprite, ox, oy);
+        ctx.restore();
+      }
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  // As the eye turns, change the projection, shading and overlap of the layers.
+  // All visible details are already typeset.
+  function buildLayers() {
+    return {
+      sclera: layer(1370, 520, paintSclera),
+      veins: layer(1370, 490, paintVeins),
+      corners: layer(1220, 460, paintCorners),
+      iris: layer(2 * R + 18, 2 * R + 18, paintIris),
+      pupil: layer(216, 216, paintPupil),
+      lights: layer(440, 440, paintReflections),
+      folds: layer(WIDTH, HEIGHT, paintFolds),
+      lids: [makeLid(false), makeLid(true)],
+      resting: layer(WIDTH, HEIGHT),
+      lift: null
+    };
+  }
+  let art;
+
+  // Reuse the eyelid layer while the gaze stays at the same height.
+  function restAt(lift) {
+    if (art.lift === lift) return;
+    art.lift = lift;
+    art.aperture = opening(0, lift);
+    const ctx = art.resting.img.getContext('2d');
+    ctx.clearRect(-WIDTH, -HEIGHT, 2 * WIDTH, 2 * HEIGHT);
+    paintLids(ctx, art.lids, 0, lift);
+  }
+
+  let resizePending = true;
+  function resize() {
+    resizePending = false;
+    const span = lerp(1310, WIDTH, smooth(420, 1000, innerWidth));
+    const fit = min(innerWidth / span, innerHeight / HEIGHT);
+    canvas.style.width = WIDTH * fit + 'px';
+    canvas.style.height = HEIGHT * fit + 'px';
+    screen.setTransform(canvas.width / WIDTH, 0, 0, canvas.height / HEIGHT,
+      canvas.width / 2, canvas.height / 2);
+  }
+  window.addEventListener('resize', () => { resizePending = true; });
+
+  const target = { x: 0, y: 0, speed: 0, time: -1000 };
+  const eye = { x: 0, y: 0, pupil: 85, drive: 0, squeeze: 1 };
+  const focus = { x: 0, y: 0, dx: 0, dy: 0, next: 0.36 };
+  let blinkStart = -1, nextBlink = 3 + Math.random() * 4, queued = false;
+  let time = 0, previous = -1, nextFrame = 0;
+
+  function aim(e) {
+    const x = clamp(e.clientX / max(1, innerWidth) * 2 - 1, -1, 1);
+    const y = clamp(e.clientY / max(1, innerHeight) * 2 - 1, -1, 1);
+    const now = performance.now(), dt = clamp(now - target.time, 8, 120);
+    const velocity = hypot(x - target.x, y - target.y) * 250 / dt;
+    target.speed = max(target.speed, min(1, velocity));
+    target.time = now;
+    target.x = x;
+    target.y = y;
+  }
+
+  function blink() {
+    if (time - blinkStart < BLINK_TIME) {
+      queued = true;
+      return;
+    }
+    queued = false;
+    blinkStart = time;
+    nextBlink = time + 3 + 4 * Math.random();
+  }
+
+  function blinkPhase() {
+    if (time >= nextBlink || (queued && time - blinkStart >= BLINK_TIME)) blink();
+    const t = time - blinkStart;
+    if (t < 0.097) return smooth(0, 0.097, t);
+    if (t < 0.133) return 1;
+    return 1 - smooth(0.133, BLINK_TIME, t);
+  }
+
+  window.addEventListener('pointermove', aim, { passive: true });
+  window.addEventListener('pointerdown', aim, { passive: true });
+  window.addEventListener('click', blink);
+  // Press S to save the current 3840 × 2160 frame on a black background.
+  function saveFrame() {
+    if (!art) return;
+    const still = surface(canvas.width, canvas.height);
+    const context = still.getContext('2d', { alpha: false });
+    context.fillStyle = '#050505';
+    context.fillRect(0, 0, still.width, still.height);
+    context.drawImage(canvas, 0, 0);
+    still.toBlob(blob => {
+      if (!blob) return;
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(blob);
+      link.download = 'ASCII-Eye-4K.png';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 15000);
+    });
+  }
+
+  window.addEventListener('keydown', e => {
+    if (!e.repeat && e.code === 'KeyS' && !e.ctrlKey && !e.altKey && !e.metaKey) saveFrame();
+    if (!e.repeat && (e.code === 'Space' || e.code === 'Enter')) blink();
+  });
+
+  // Keep the entire pupil within the open eyelids, including along steep slopes.
+  // A blink covers the eye without changing the direction of the gaze.
+  function limitY(x, y, radius, lift) {
+    let lo = -Infinity, hi = Infinity;
+    for (let i = -12; i <= 12; i++) {
+      const dx = radius * i / 12;
+      const dy = sqrt(max(0, radius * radius - dx * dx));
+      lo = max(lo, lidY(x + dx, true, 0, lift) + dy + 9);
+      hi = min(hi, lidY(x + dx, false, 0, lift) - dy - 9);
+    }
+    return clamp(y, lo, hi);
+  }
+
+  function update(dt) {
+    // Exponential interpolation keeps the motion consistent across refresh rates.
+    const ease = rate => 1 - exp(-rate * dt);
+    if (time >= focus.next) {
+      focus.next = time + 0.23 + Math.random() ** 1.4 * 1.29;
+      const a = Math.random() * TAU, d = 1.6 + Math.random() * 4.5;
+      focus.dx = cos(a) * d;
+      focus.dy = sin(a) * d * 0.78;
+    }
+    focus.x = lerp(focus.x, focus.dx, ease(64));
+    focus.y = lerp(focus.y, focus.dy, ease(64));
+    const tremorX = 0.34 * sin(time * 27) + 0.19 * sin(time * 53);
+    const tremorY = 0.27 * cos(time * 32) + 0.15 * cos(time * 57);
+    const aimX = target.x * 260 / sqrt(1 + 0.18 * target.y ** 2);
+    const aimY = target.y * 83 / sqrt(1 + 0.46 * target.x ** 2);
+    eye.x = lerp(eye.x, aimX, ease(13.5));
+    eye.y = lerp(eye.y, aimY, ease(13.5));
+    target.speed *= exp(-3.2 * dt);
+    eye.drive = lerp(eye.drive, target.speed, ease(5.2));
+    const breathe = 2.7 * sin(time * 1.53) + 1.65 * sin(time * 2.25 + 0.4);
+    eye.pupil = lerp(eye.pupil, 85 + breathe + 10 * eye.drive, ease(5.7));
+    const x = eye.x + focus.x + tremorX;
+    const lift = round(eye.y * 0.94) / 4;
+    const y = limitY(x, eye.y + focus.y + tremorY, eye.pupil, lift);
+    eye.squeeze = sqrt(1 - (x / 508) ** 2);
+    return { x, y, lift };
+  }
+
+  function drawBall(x, y, aperture) {
+    const ctx = screen;
+    ctx.save();
+    ctx.clip(aperture.path);
+    stamp(ctx, art.sclera, x * 0.14, y * 0.18);
+    // A faint double pulse follows a resting rhythm of 64 beats per minute.
+    const beat = (time * HEART_RATE / 60) % 1;
+    ctx.globalAlpha = 0.84 + 0.093 * bell((beat - 0.18) / 0.091)
+      + 0.035 * bell((beat - 0.4) / 0.12);
+    stamp(ctx, art.veins, x * 0.23, y * 0.26);
+    ctx.globalAlpha = 1;
+    stamp(ctx, art.corners);
+
+    // Masks only remove ink. The typeface supplies all visible detail.
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(eye.squeeze, sqrt(1 - (y / 525) ** 2));
+    // Soften the edge of the cornea by reducing the opacity of the sclera
+    // glyphs where they meet the outer rim of the iris.
+    const shadow = ctx.createRadialGradient(0, 0, R, 0, 0, R * 1.14);
+    shadow.addColorStop(0, 'rgba(0,0,0,0.61)');
+    shadow.addColorStop(0.29, 'rgba(0,0,0,0.24)');
+    shadow.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.globalCompositeOperation = 'destination-out';
+    ctx.fillStyle = shadow;
+    ctx.fillRect(-R * 1.15, -R * 1.15, R * 2.3, R * 2.3);
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.beginPath();
+    ctx.arc(0, 0, R + 0.7, 0, TAU);
+    ctx.clip();
+    ctx.clearRect(-R - 1, -R - 1, 2 * R + 2, 2 * R + 2);
+    stamp(ctx, art.iris);
+    ctx.restore();
+
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(eye.pupil / 100, eye.pupil / 100);
+    ctx.beginPath();
+    ctx.arc(0, 0, 100, 0, TAU);
+    ctx.clip();
+    ctx.clearRect(-101, -101, 202, 202);
+    stamp(ctx, art.pupil);
+    ctx.restore();
+    stamp(ctx, art.lights, x * 0.64, y * 0.58);
+
+    // Use destination-out to cast a soft upper eyelid shadow
+    // by fading the existing marks.
+    ctx.globalCompositeOperation = 'destination-out';
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = 'rgba(0,0,0,0.1)';
+    ctx.lineWidth = 25;
+    ctx.stroke(aperture.path);
+    for (let i = 16; i >= 1; i--) {
+      ctx.lineWidth = i * 9;
+      ctx.strokeStyle = 'rgba(0,0,0,' + (0.127 - i * 0.0066) + ')';
+      ctx.stroke(aperture.shade);
+    }
+    ctx.restore();
+  }
+
+  function frame(now) {
+    requestAnimationFrame(frame);
+    // Skip redundant frames on high-refresh-rate displays.
+    if (!resizePending && previous >= 0 && now < nextFrame - 0.8) return;
+    nextFrame = resizePending || previous < 0 || now - nextFrame >= FRAME
+      ? now + FRAME : nextFrame + FRAME;
+    if (resizePending) resize();
+    if (!art) {
+      art = buildLayers();
+      // The animation now uses cached layers, so the glyph masks can be freed.
+      masks.clear();
+    }
+    const dt = previous < 0 ? 0 : clamp((now - previous) / 1000, 0, 0.067);
+    previous = now;
+    time += dt;
+    const { x, y, lift } = update(dt);
+    const closed = blinkPhase();
+    if (!closed) restAt(lift);
+    screen.clearRect(-WIDTH, -HEIGHT, 2 * WIDTH, 2 * HEIGHT);
+    if (closed < 0.999) drawBall(x, y, closed ? opening(closed, lift) : art.aperture);
+    stamp(screen, art.folds, 0, lift * 0.3);
+    if (closed > 0) paintLids(screen, art.lids, closed, lift);
+    else stamp(screen, art.resting);
+  }
+
+  document.addEventListener('visibilitychange', () => { previous = -1; });
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
